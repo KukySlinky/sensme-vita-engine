@@ -213,7 +213,6 @@ static void draw_border_rect(float x, float y, float w, float h, float thickness
 static void draw_glowing_game_label(float cx, float cy, float scale, uint8_t alpha) {
     if (alpha == 0) return;
 
-    // Soft blur halo layers around "GAME" mark
     float halo_w = 132.0f * scale;
     float halo_h = 34.0f * scale;
 
@@ -229,11 +228,9 @@ static void draw_glowing_game_label(float cx, float cy, float scale, uint8_t alp
         );
     }
 
-    // Crisp glass pill backing behind "GAME"
     vita2d_draw_rectangle(cx - halo_w * 0.5f, cy - halo_h * 0.5f, halo_w, halo_h, RGBA8(15, 32, 62, (uint8_t)((alpha * 175) / 255)));
     draw_border_rect(cx - halo_w * 0.5f, cy - halo_h * 0.5f, halo_w, halo_h, 2.0f * scale, RGBA8(220, 245, 255, alpha));
 
-    // Stylized geometric "GAME" letterforms (4 letters across halo_w)
     float lw = 22.0f * scale;
     float lh = 20.0f * scale;
     float gap = 8.0f * scale;
@@ -442,7 +439,6 @@ int main(void) {
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
-    sceTouchEnableSampling(SCE_TOUCH_PORT_FRONT);
 
     int motion_ok = (sceMotionStartSampling() >= 0);
 
@@ -472,7 +468,6 @@ int main(void) {
     float parallax_x = 0.0f;
     float parallax_y = 0.0f;
 
-    // Touch tracking state
     int touch_active = 0;
     float touch_start_x = 0.0f;
     float touch_start_y = 0.0f;
@@ -491,7 +486,6 @@ int main(void) {
         uint32_t pressed = pad.buttons & ~prev_buttons;
         prev_buttons = pad.buttons;
 
-        // Motion parallax sampling
         float target_px = 0.0f;
         float target_py = 0.0f;
         if (motion_ok) {
@@ -505,7 +499,6 @@ int main(void) {
         parallax_x += (target_px - parallax_x) * 0.10f;
         parallax_y += (target_py - parallax_y) * 0.10f;
 
-        // Touch sampling
         SceTouchData touch;
         memset(&touch, 0, sizeof(touch));
         sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
@@ -549,7 +542,6 @@ int main(void) {
             }
         }
 
-        // Physical button handling
         if (view_state == VIEW_SECTIONS) {
             if (pressed & SCE_CTRL_RIGHT) {
                 selected_section = (selected_section + 1) % num_sections;
@@ -590,7 +582,6 @@ int main(void) {
             }
         }
 
-        // Apply inertia when released
         if (!touch_active && fabsf(touch_velocity) > 0.001f) {
             if (view_state == VIEW_SECTIONS) {
                 smooth_section = clampf(smooth_section - touch_velocity, 0.0f, (float)(num_sections - 1));
@@ -608,7 +599,6 @@ int main(void) {
             }
         }
 
-        // Lazy-load visible covers and free distant ones to keep memory lean
         if (sections[selected_section].is_games_section && cover_count > 0 && (view_state == VIEW_ZOOM_IN || view_state == VIEW_SECTION_ITEMS)) {
             int center_c = (int)roundf(smooth_cover);
             for (int k = center_c - 2; k <= center_c + 2; k++) {
@@ -621,7 +611,6 @@ int main(void) {
             unload_distant_covers(covers, cover_count, -100, 0);
         }
 
-        // Zoom transition updates
         if (view_state == VIEW_ZOOM_IN) {
             zoom_t += 0.06f;
             if (zoom_t >= 1.0f) {
@@ -649,7 +638,6 @@ int main(void) {
         float base_cx = SCREEN_W * 0.5f;
         float base_cy = 215.0f;
 
-        // Render Sections Carousel (fades/zooms when entering a section)
         if (z < 0.99f) {
             float sec_fade = 1.0f - z;
             for (int i = 0; i < num_sections; i++) {
@@ -661,7 +649,6 @@ int main(void) {
                 float depth_scale = cosf(theta);
                 float scale = lerp_f(0.55f, (i == selected_section) ? 1.15f : 1.0f, clamp01(depth_scale)) * (1.0f - 0.35f * z);
 
-                // Subtle parallax offset per section card
                 float p_card_x = -parallax_x * lerp_f(8.0f, 18.0f, clamp01(depth_scale));
                 float p_card_y = -parallax_y * 6.0f;
 
@@ -674,7 +661,6 @@ int main(void) {
                 float left = cx - cw * 0.5f;
                 float top = cy - ch * 0.5f;
 
-                // Tap on section card
                 if (tap_detected && view_state == VIEW_SECTIONS && point_in_rect(tap_x, tap_y, left, top, cw, ch)) {
                     if (i == selected_section) {
                         if (sections[i].is_games_section && cover_count > 0) {
@@ -699,21 +685,18 @@ int main(void) {
                 );
                 vita2d_draw_rectangle(left, top, cw, ch, body);
 
-                // Aero-glass highlight frame on active section
                 if (i == selected_section) {
                     uint32_t glow = RGBA8(235, 248, 255, (uint8_t)(230.0f * sec_fade));
                     draw_border_rect(left - 2.0f, top - 2.0f, cw + 4.0f, ch + 4.0f, 3.0f, glow);
                     draw_reflection_below_water(NULL, sections[i].card_color, cx, cw, ch, phase, sec_fade);
                 }
 
-                // Glowing "GAME" mark on first/center section
                 if (sections[i].is_games_section) {
                     draw_glowing_game_label(cx, cy, scale, card_a);
                 }
             }
         }
 
-        // Render Section Covers View (when zoomed into a section)
         if (z > 0.02f) {
             if (sections[selected_section].is_games_section && cover_count > 0) {
                 for (int i = 0; i < cover_count; i++) {
@@ -725,7 +708,6 @@ int main(void) {
                     float depth_scale = cosf(theta);
                     float scale = lerp_f(0.55f, (i == selected_cover) ? 1.15f : 1.0f, clamp01(depth_scale)) * lerp_f(0.5f, 1.0f, z);
 
-                    // Subtle parallax on game covers
                     float p_cov_x = -parallax_x * lerp_f(10.0f, 22.0f, clamp01(depth_scale));
                     float p_cov_y = -parallax_y * 8.0f;
 
@@ -771,13 +753,11 @@ int main(void) {
                     }
                 }
 
-                // Tap outside covers when zoomed in returns to sections
                 if (tap_detected && view_state == VIEW_SECTION_ITEMS && tap_y > 385.0f) {
                     view_state = VIEW_ZOOM_OUT;
                     tap_detected = 0;
                 }
             } else {
-                // Empty/non-game section panel: tap returns to sections
                 uint8_t panel_a = (uint8_t)(210.0f * z);
                 vita2d_draw_rectangle(240.0f, 125.0f, 480.0f, 200.0f, RGBA8(15, 25, 45, panel_a));
                 draw_border_rect(240.0f, 125.0f, 480.0f, 200.0f, 2.0f, RGBA8(220, 242, 255, panel_a));
@@ -788,7 +768,6 @@ int main(void) {
             }
         }
 
-        // Bottom indicator bar
         uint8_t bar_a = (uint8_t)(210.0f * (1.0f - 0.5f * z));
         vita2d_draw_rectangle(380.0f, 352.0f, 200.0f, 3.0f, RGBA8(235, 248, 255, bar_a));
 
