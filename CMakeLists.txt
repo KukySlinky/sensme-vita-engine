@@ -18,7 +18,6 @@ target_link_libraries(${PROJECT_NAME}
     vita2d
     SceAppMgr_stub
     SceCommonDialog_stub
-    SceSharedFb_stub
     SceDisplay_stub
     SceGxm_stub
     SceCtrl_stub
