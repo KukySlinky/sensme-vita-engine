@@ -16,12 +16,12 @@ add_executable(${PROJECT_NAME}
 
 target_link_libraries(${PROJECT_NAME}
     vita2d
-    SceDisplay_stub
-    SceGxm_stub
-    SceCtrl_stub
     SceAppMgr_stub
     SceCommonDialog_stub
     SceSharedFb_stub
+    SceDisplay_stub
+    SceGxm_stub
+    SceCtrl_stub
     SceKernelThreadMgr_stub
     SceLibKernel_stub
     m
