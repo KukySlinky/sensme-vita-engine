@@ -72,6 +72,27 @@ typedef struct {
     char seen_ids[MAX_COVERS][32];
 } PersistedState;
 
+typedef struct {
+    float curve_radius;
+    float item_spacing;
+    float viewport_half_width;
+    float fade_margin;
+    float depth_z_far;
+    float depth_z_near;
+    float scale_center;
+    float scale_edge;
+    float perspective_fov;
+} ConcaveCarouselConfig;
+
+typedef struct {
+    float screen_x;
+    float screen_y;
+    float depth_z;
+    float scale;
+    float alpha;
+    int visible;
+} ConcaveItemPose;
+
 static SceUID g_log_fd = -1;
 
 static void log_init(void) {
@@ -123,6 +144,11 @@ static float smoothstep01(float t) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+static float smoothstep_edge(float edge0, float edge1, float x) {
+    if (edge1 <= edge0) return (x >= edge1) ? 1.0f : 0.0f;
+    return smoothstep01((x - edge0) / (edge1 - edge0));
+}
+
 static float lerp_f(float a, float b, float t) {
     return a + (b - a) * t;
 }
@@ -138,6 +164,56 @@ static uint32_t blend_rgba(uint32_t c1, uint32_t c2, float t) {
     uint8_t b = lerp_u8((c1 >> 16) & 0xFF, (c2 >> 16) & 0xFF, t);
     uint8_t a = lerp_u8((c1 >> 24) & 0xFF, (c2 >> 24) & 0xFF, t);
     return RGBA8(r, g, b, a);
+}
+
+/* Concave holographic arc math:
+ * Center (X ~ 0) is farther from camera (high Z, smaller scale),
+ * curving forward toward viewport edges (lower Z, larger scale). */
+static ConcaveItemPose calc_concave_pose(
+    const ConcaveCarouselConfig *cfg,
+    float rel_pos,
+    float base_cx,
+    float base_cy,
+    float zoom_factor,
+    int is_selected
+) {
+    ConcaveItemPose pose;
+    memset(&pose, 0, sizeof(pose));
+
+    float angle = rel_pos * cfg->item_spacing;
+    float arc_x = cfg->curve_radius * sinf(angle);
+    float edge_factor = clamp01(fabsf(arc_x) / cfg->viewport_half_width);
+
+    float z_span = cfg->depth_z_far - cfg->depth_z_near;
+    pose.depth_z = cfg->depth_z_far - z_span * edge_factor;
+    if (pose.depth_z < 1.0f) pose.depth_z = 1.0f;
+
+    float persp_factor = (cfg->perspective_fov > 1.0f) ? (cfg->depth_z_far / pose.depth_z) : 1.0f;
+    float persp_mod = lerp_f(1.0f, persp_factor, 0.35f);
+    float lateral_scale = lerp_f(cfg->scale_center, cfg->scale_edge, edge_factor);
+    float focus_pop = is_selected ? (0.10f * (1.0f - edge_factor * 0.5f)) : 0.0f;
+
+    pose.scale = (lateral_scale * persp_mod + focus_pop) * lerp_f(0.75f, 1.0f, zoom_factor);
+
+    float projected_dx = arc_x * lerp_f(1.0f, persp_factor, 0.18f);
+    pose.screen_x = base_cx + projected_dx;
+
+    /* Concave curve: center sits slightly higher/farther, edges curve slightly forward/lower */
+    float concave_arc_y = cfg->curve_radius * (1.0f - cosf(angle)) * 0.12f;
+    pose.screen_y = base_cy + concave_arc_y - zoom_factor * 20.0f;
+
+    float abs_dx = fabsf(projected_dx);
+    if (abs_dx >= cfg->viewport_half_width) {
+        pose.alpha = 0.0f;
+        pose.visible = 0;
+    } else {
+        float fade_start = cfg->viewport_half_width - cfg->fade_margin;
+        if (fade_start < 0.0f) fade_start = 0.0f;
+        pose.alpha = 1.0f - smoothstep_edge(fade_start, cfg->viewport_half_width, abs_dx);
+        pose.visible = (pose.alpha > 0.01f) ? 1 : 0;
+    }
+
+    return pose;
 }
 
 static int ends_with_ci(const char *str, const char *ext) {
@@ -174,7 +250,7 @@ static int id_in_list(char list[][32], uint32_t count, const char *id) {
 static void save_persistent_state(GameCoverItem *covers, int cover_count) {
     PersistedState st;
     memset(&st, 0, sizeof(st));
-    st.magic = 0x534D5631U; // "SMV1"
+    st.magic = 0x534D5631U;
 
     for (int i = 0; i < cover_count; i++) {
         if (covers[i].is_favorite && st.fav_count < MAX_COVERS) {
@@ -343,7 +419,6 @@ static void draw_rounded_rect(float x, float y, float w, float h, float r, uint3
     }
 }
 
-// Minimalist section indicator mark
 static void draw_minimal_section_label(SectionKind kind, float cx, float cy, float scale, int glowing, uint8_t alpha) {
     if (alpha == 0) return;
 
@@ -411,7 +486,6 @@ static float get_loop_phase(uint64_t start_us) {
     return (float)mod_us / (float)LOOP_PERIOD_US;
 }
 
-// Faster, irregular multi-harmonic water surface in a seamless 30s loop
 static void draw_water_surface(float phase, uint32_t tint, float zoom_fade, float px) {
     float two_pi = 2.0f * PI_F;
     float angle = phase * two_pi;
@@ -480,7 +554,6 @@ static void draw_texture_aspect_fit(vita2d_texture *tex, float left, float top, 
     vita2d_draw_texture_tint_scale(tex, img_x, img_y, sx, sy, tint);
 }
 
-// Per-cover inverted water reflection with 50% attenuation (max alpha ~128) and irregular wave distortion
 static void draw_per_cover_inverted_reflection(vita2d_texture *tex, float cx, float cw, float ch, float phase, float strength) {
     if (!tex || strength <= 0.01f) return;
 
@@ -513,7 +586,6 @@ static void draw_per_cover_inverted_reflection(vita2d_texture *tex, float cx, fl
 
         float ripple_dx = (w1 * 11.0f + w2 * 6.0f) * (0.25f + t * 1.8f);
 
-        // Inverted vertical sampling from bottom of cover toward top
         float sample_h = tex_h / (float)slices;
         float inv_pos = 1.0f - t + 0.045f * w1;
         float src_y = clampf(inv_pos * tex_h - sample_h, 0.0f, tex_h - sample_h);
@@ -522,7 +594,6 @@ static void draw_per_cover_inverted_reflection(vita2d_texture *tex, float cx, fl
         float sy = slice_h / sample_h;
         float img_rx = cx - (draw_w * 0.5f) + ripple_dx;
 
-        // 50% attenuation cap (128 / 255) fading smoothly downward
         float atten = 0.50f * (1.0f - t * 0.75f);
         float alpha_f = 255.0f * atten * strength;
         if (alpha_f < 0.0f) alpha_f = 0.0f;
@@ -635,6 +706,30 @@ int main(void) {
 
     int motion_ok = (sceMotionStartSampling() >= 0);
     log_msg("Motion sampling active: %d", motion_ok);
+
+    ConcaveCarouselConfig sec_cfg = {
+        .curve_radius = 620.0f,
+        .item_spacing = 0.27f,
+        .viewport_half_width = SCREEN_W * 0.48f,
+        .fade_margin = 85.0f,
+        .depth_z_far = 820.0f,
+        .depth_z_near = 320.0f,
+        .scale_center = 0.64f,
+        .scale_edge = 1.16f,
+        .perspective_fov = 560.0f
+    };
+
+    ConcaveCarouselConfig cov_cfg = {
+        .curve_radius = 650.0f,
+        .item_spacing = 0.28f,
+        .viewport_half_width = SCREEN_W * 0.49f,
+        .fade_margin = 90.0f,
+        .depth_z_far = 840.0f,
+        .depth_z_near = 300.0f,
+        .scale_center = 0.66f,
+        .scale_edge = 1.22f,
+        .perspective_fov = 560.0f
+    };
 
     SectionCard all_sections[MAX_SECTIONS] = {
         { SEC_GAME,      "GAME", RGBA8(42, 112, 196, 255), RGBA8(45, 130, 225, 255), 1 },
@@ -781,7 +876,6 @@ int main(void) {
                     touch_velocity = 0.0f;
                     moved_this_frame = 1;
                 }
-                // D-Pad Up: add selected item to Favorites (non-destructive playlist behavior)
                 if (pressed & SCE_CTRL_UP) {
                     int g_idx = item_indices[selected_item];
                     if (!covers[g_idx].is_favorite) {
@@ -791,7 +885,6 @@ int main(void) {
                         log_msg("Added %s to Favorites", covers[g_idx].title_id);
                     }
                 }
-                // D-Pad Down: remove selected item from Favorites ONLY when inside Favorites
                 if (pressed & SCE_CTRL_DOWN) {
                     if (cur_kind == SEC_FAVORITES) {
                         int g_idx = item_indices[selected_item];
@@ -894,7 +987,6 @@ int main(void) {
         parallax_x += (target_px - parallax_x) * (parallax_allowed ? 0.15f : 0.26f);
         parallax_y += (target_py - parallax_y) * (parallax_allowed ? 0.15f : 0.26f);
 
-        // Keep loaded textures constrained to active item neighborhood
         if (has_items_section && item_count > 0 && (view_state == VIEW_ZOOM_IN || view_state == VIEW_SECTION_ITEMS)) {
             int center_idx_in_list = (int)roundf(smooth_item);
             for (int k = center_idx_in_list - 2; k <= center_idx_in_list + 2; k++) {
@@ -934,29 +1026,22 @@ int main(void) {
         float base_cx = SCREEN_W * 0.5f;
         float base_cy = 215.0f;
 
-        // Horizontal cylinder sections view
+        /* Concave sections carousel */
         if (view_state == VIEW_SECTIONS || view_state == VIEW_ZOOM_IN || view_state == VIEW_ZOOM_OUT) {
             float sec_fade = 1.0f - z;
             for (int i = 0; i < vis_sec_count; i++) {
                 float rel = (float)i - smooth_section;
-                if (fabsf(rel) > 3.2f) continue;
+                if (fabsf(rel) > 4.2f) continue;
 
-                float theta = rel * 0.36f;
-                float cyl_x = sinf(theta) * 325.0f;
-                float cyl_z = cosf(theta);
-                float focus_pop = (i == selected_section) ? (0.12f * clamp01(cyl_z)) : 0.0f;
-                float scale = lerp_f(0.52f, 1.0f + focus_pop, clamp01(cyl_z)) * (1.0f - 0.30f * z);
+                ConcaveItemPose pose = calc_concave_pose(&sec_cfg, rel, base_cx, base_cy, 1.0f - z * 0.3f, i == selected_section);
+                if (!pose.visible) continue;
 
                 float sec_axis = (float)(i + 1) * 0.25f;
-                float p_sec_x = -parallax_x * lerp_f(10.0f, 28.0f, clamp01(cyl_z)) * (0.75f + 0.25f * sinf(sec_axis));
-                float p_sec_y = -parallax_y * lerp_f(5.0f, 12.0f, clamp01(cyl_z));
+                float cx = pose.screen_x - parallax_x * (12.0f * pose.scale) * (0.75f + 0.25f * sinf(sec_axis));
+                float cy = pose.screen_y - parallax_y * (7.0f * pose.scale);
 
-                float recede_y = (1.0f - clamp01(cyl_z)) * -18.0f;
-                float cx = base_cx + cyl_x + p_sec_x;
-                float cy = base_cy + recede_y + p_sec_y - z * 30.0f;
-
-                float cw = 188.0f * scale * lerp_f(0.75f, 1.0f, clamp01(cyl_z));
-                float ch = 104.0f * scale;
+                float cw = 186.0f * pose.scale;
+                float ch = 102.0f * pose.scale;
                 float left = cx - cw * 0.5f;
                 float top = cy - ch * 0.5f;
 
@@ -978,47 +1063,53 @@ int main(void) {
                     tap_detected = 0;
                 }
 
-                uint8_t card_a = (uint8_t)(lerp_f(120.0f, 255.0f, clamp01(cyl_z)) * sec_fade);
-                if (i == selected_section) card_a = (uint8_t)(255.0f * sec_fade);
-
+                uint8_t card_a = (uint8_t)(255.0f * pose.alpha * sec_fade);
                 uint32_t body = RGBA8(
                     (uint8_t)((vis_sections[i].card_color >> 0) & 0xFF),
                     (uint8_t)((vis_sections[i].card_color >> 8) & 0xFF),
                     (uint8_t)((vis_sections[i].card_color >> 16) & 0xFF),
                     card_a
                 );
-                draw_rounded_rect(left, top, cw, ch, 12.0f * scale, body);
-                draw_minimal_section_label(vis_sections[i].kind, cx, cy, scale, i == selected_section, card_a);
+                draw_rounded_rect(left, top, cw, ch, 12.0f * pose.scale, body);
+                draw_minimal_section_label(vis_sections[i].kind, cx, cy, pose.scale, i == selected_section, card_a);
             }
         }
 
-        // Section covers view: horizontal cylinder, rounded corners, Z-sorted overlap, per-cover inverted reflection
+        /* Concave covers view: sorted by depth_z descending (farther items drawn first, nearer edge items in front) */
         if ((view_state == VIEW_ZOOM_IN || view_state == VIEW_SECTION_ITEMS || view_state == VIEW_ZOOM_OUT) &&
             has_items_section && item_count > 0) {
 
             int order[MAX_COVERS];
-            float depth_key[MAX_COVERS];
+            float z_key[MAX_COVERS];
+            ConcaveItemPose poses[MAX_COVERS];
             int active_count = 0;
 
             for (int k = 0; k < item_count; k++) {
                 float rel = (float)k - smooth_item;
-                if (fabsf(rel) > 3.4f) continue;
+                if (fabsf(rel) > 4.4f) continue;
+                ConcaveItemPose p = calc_concave_pose(&cov_cfg, rel, base_cx, 212.0f, z, k == selected_item);
+                if (!p.visible) continue;
                 order[active_count] = k;
-                depth_key[active_count] = cosf(rel * 0.36f);
+                z_key[active_count] = p.depth_z;
+                poses[active_count] = p;
                 active_count++;
             }
 
-            // Back-to-front depth sort so front covers overlap behind covers
+            /* Sort descending by depth_z so larger/nearer items (smaller Z) draw over farther items (larger Z) */
             for (int a = 0; a < active_count - 1; a++) {
                 for (int b = a + 1; b < active_count; b++) {
-                    if (depth_key[b] < depth_key[a]) {
-                        float td = depth_key[a];
-                        depth_key[a] = depth_key[b];
-                        depth_key[b] = td;
+                    if (z_key[b] > z_key[a]) {
+                        float tz = z_key[a];
+                        z_key[a] = z_key[b];
+                        z_key[b] = tz;
 
                         int ti = order[a];
                         order[a] = order[b];
                         order[b] = ti;
+
+                        ConcaveItemPose tp = poses[a];
+                        poses[a] = poses[b];
+                        poses[b] = tp;
                     }
                 }
             }
@@ -1026,26 +1117,14 @@ int main(void) {
             for (int idx = 0; idx < active_count; idx++) {
                 int k = order[idx];
                 int g_idx = item_indices[k];
-                float rel = (float)k - smooth_item;
-
-                float theta = rel * 0.36f;
-                float cyl_x = sinf(theta) * 335.0f;
-                float cyl_z = cosf(theta);
-
-                float focus_pop = (k == selected_item) ? (0.13f * clamp01(cyl_z)) : 0.0f;
-                float scale = lerp_f(0.52f, 1.0f + focus_pop, clamp01(cyl_z)) * lerp_f(0.70f, 1.0f, z);
+                ConcaveItemPose p = poses[idx];
 
                 float cov_axis = (float)(g_idx + 1) * 0.37f;
-                float p_cov_x = -parallax_x * lerp_f(11.0f, 32.0f, clamp01(cyl_z)) * (0.72f + 0.28f * cosf(cov_axis));
-                float p_cov_y = -parallax_y * lerp_f(6.0f, 14.0f, clamp01(cyl_z)) * (0.75f + 0.25f * sinf(cov_axis));
+                float cx = p.screen_x - parallax_x * (14.0f * p.scale) * (0.72f + 0.28f * cosf(cov_axis));
+                float cy = p.screen_y - parallax_y * (8.0f * p.scale) * (0.75f + 0.25f * sinf(cov_axis));
 
-                float recede_y = (1.0f - clamp01(cyl_z)) * -18.0f;
-                float forward_y = (k == selected_item) ? (6.0f * clamp01(cyl_z)) : 0.0f;
-
-                float cx = base_cx + cyl_x + p_cov_x;
-                float cy = 212.0f + recede_y + forward_y + p_cov_y;
-                float cw = 212.0f * scale * lerp_f(0.76f, 1.0f, clamp01(cyl_z));
-                float ch = 136.0f * scale;
+                float cw = 212.0f * p.scale;
+                float ch = 136.0f * p.scale;
                 float left = cx - cw * 0.5f;
                 float top = cy - ch * 0.5f;
 
@@ -1061,14 +1140,13 @@ int main(void) {
                     tap_detected = 0;
                 }
 
-                uint8_t cov_a = (uint8_t)(lerp_f(135.0f, 255.0f, clamp01(cyl_z)) * z);
-                if (k == selected_item) cov_a = (uint8_t)(255.0f * z);
+                uint8_t cov_a = (uint8_t)(255.0f * p.alpha * z);
 
-                draw_rounded_rect(left, top, cw, ch, 12.0f * scale, RGBA8(16, 28, 48, (uint8_t)(cov_a * 0.35f)));
+                draw_rounded_rect(left, top, cw, ch, 12.0f * p.scale, RGBA8(16, 28, 48, (uint8_t)(cov_a * 0.35f)));
 
                 if (covers[g_idx].loaded && covers[g_idx].tex) {
                     draw_texture_aspect_fit(covers[g_idx].tex, left, top, cw, ch, 3.0f, RGBA8(255, 255, 255, cov_a));
-                    draw_per_cover_inverted_reflection(covers[g_idx].tex, cx, cw, ch, phase, z * lerp_f(0.45f, 1.0f, clamp01(cyl_z)));
+                    draw_per_cover_inverted_reflection(covers[g_idx].tex, cx, cw, ch, phase, p.alpha * z);
                 }
             }
 
