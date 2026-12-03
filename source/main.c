@@ -176,7 +176,7 @@ static void draw_water_surface(float phase, uint32_t tint, float zoom_fade) {
     vita2d_draw_rectangle(0.0f, WATER_Y, SCREEN_W, 2.0f, line_col);
 }
 
-static void draw_card_content(SectionCard *card, float left, float top, float cw, float ch, uint8_t card_alpha, vita2d_pgf *font) {
+static void draw_card_content(SectionCard *card, float left, float top, float cw, float ch, uint8_t card_alpha) {
     uint32_t body = RGBA8(
         (uint8_t)((card->card_color >> 0) & 0xFF),
         (uint8_t)((card->card_color >> 8) & 0xFF),
@@ -209,9 +209,6 @@ static void draw_card_content(SectionCard *card, float left, float top, float cw
             scale_y,
             RGBA8(255, 255, 255, card_alpha)
         );
-    } else if (font) {
-        uint8_t txt_a = (uint8_t)((card_alpha * 220) / 255);
-        vita2d_pgf_draw_text(font, left + 12.0f, top + ch * 0.55f, RGBA8(255, 255, 255, txt_a), 1.0f, card->label);
     }
 
     // Subtle top aero-glass sheen
@@ -277,7 +274,6 @@ int main(void) {
     vita2d_set_clear_color(RGBA8(12, 24, 48, 255));
     vita2d_set_vblank_wait(1);
 
-    vita2d_pgf *font = vita2d_load_default_pgf();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
 
     SectionCard cards[6] = {
@@ -385,7 +381,7 @@ int main(void) {
             uint8_t card_alpha = (uint8_t)lerp_f(140.0f, 255.0f, clamp01(depth_scale) * (1.0f - 0.65f * z));
             if (i == selected) card_alpha = 255;
 
-            draw_card_content(&cards[i], left, top, cw, ch, card_alpha, font);
+            draw_card_content(&cards[i], left, top, cw, ch, card_alpha);
 
             if (i == selected) {
                 uint32_t glow = RGBA8(235, 248, 255, (uint8_t)(230.0f * (1.0f - 0.5f * z)));
@@ -394,18 +390,14 @@ int main(void) {
             }
         }
 
-        if (font) {
-            vita2d_pgf_draw_text(font, 360.0f, 355.0f, RGBA8(245, 250, 255, 240), 1.2f, cards[selected].label);
-        }
+        // Indicator bar beneath active card
+        uint8_t bar_a = (uint8_t)(210.0f * (1.0f - 0.7f * z));
+        vita2d_draw_rectangle(380.0f, 352.0f, 200.0f, 3.0f, RGBA8(235, 248, 255, bar_a));
 
         if (z > 0.05f) {
             uint8_t panel_a = (uint8_t)(210.0f * z);
             vita2d_draw_rectangle(450.0f, 150.0f, 440.0f, 180.0f, RGBA8(15, 25, 45, panel_a));
             vita2d_draw_rectangle(450.0f, 336.0f, 440.0f, 2.0f, RGBA8(240, 245, 255, panel_a));
-            if (font) {
-                vita2d_pgf_draw_text(font, 470.0f, 185.0f, RGBA8(255, 255, 255, panel_a), 1.2f, cards[selected].label);
-                vita2d_pgf_draw_text(font, 470.0f, 220.0f, RGBA8(210, 230, 255, panel_a), 0.9f, cards[selected].title_id);
-            }
         }
 
         vita2d_end_drawing();
@@ -417,9 +409,6 @@ int main(void) {
         if (cards[i].cover) {
             vita2d_free_texture(cards[i].cover);
         }
-    }
-    if (font) {
-        vita2d_free_pgf(font);
     }
     vita2d_fini();
     return 0;
