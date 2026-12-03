@@ -84,7 +84,7 @@ static vita2d_texture *load_card_cover(const char *title_id) {
     }
 
     if (tex) {
-        vita2d_set_texture_filter(tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        vita2d_texture_set_filters(tex, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
     }
 
     return tex;
