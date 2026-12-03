@@ -17,6 +17,7 @@ add_executable(${PROJECT_NAME}
 target_link_libraries(${PROJECT_NAME}
     vita2d
     SceAppMgr_stub
+    SceAppUtil_stub
     SceCommonDialog_stub
     SceDisplay_stub
     SceGxm_stub
@@ -24,6 +25,7 @@ target_link_libraries(${PROJECT_NAME}
     SceTouch_stub
     SceMotion_stub
     SceKernelThreadMgr_stub
+    SceRtc_stub
     SceLibKernel_stub
     jpeg
     png
