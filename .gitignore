@@ -1,0 +1,14 @@
+build/
+*.vpk
+*.self
+*.velf
+*.elf
+*.suprx
+*.stub
+
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
