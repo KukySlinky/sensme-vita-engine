@@ -1,9 +1,14 @@
+#include <psp2/appmgr.h>
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
+#include <psp2/io/dirent.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/motion.h>
+#include <psp2/touch.h>
 #include <vita2d.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,26 +21,38 @@
 #define LOOP_PERIOD_SEC 30.0f
 #define LOOP_PERIOD_US (30ULL * 1000ULL * 1000ULL)
 #define PI_F 3.14159265f
+#define MAX_COVERS 128
+
+typedef struct {
+    char title_id[32];
+    char full_path[192];
+    vita2d_texture *tex;
+    int loaded;
+} GameCoverItem;
 
 typedef struct {
     const char *label;
-    const char *title_id;
     uint32_t card_color;
     uint32_t ambient_tint;
-    vita2d_texture *cover;
-    int cover_checked;
+    int is_games_section;
 } SectionCard;
 
 typedef enum {
-    VIEW_CAROUSEL = 0,
+    VIEW_SECTIONS = 0,
     VIEW_ZOOM_IN,
-    VIEW_SECTION,
+    VIEW_SECTION_ITEMS,
     VIEW_ZOOM_OUT
 } ViewState;
 
 static float clamp01(float v) {
     if (v < 0.0f) return 0.0f;
     if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static float clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
     return v;
 }
 
@@ -61,33 +78,109 @@ static uint32_t blend_rgba(uint32_t c1, uint32_t c2, float t) {
     return RGBA8(r, g, b, a);
 }
 
-static int file_exists(const char *path) {
-    SceIoStat st;
-    memset(&st, 0, sizeof(st));
-    return sceIoGetstat(path, &st) >= 0;
+static int ends_with_ci(const char *str, const char *ext) {
+    size_t slen = strlen(str);
+    size_t elen = strlen(ext);
+    if (slen < elen) return 0;
+    const char *p = str + (slen - elen);
+    for (size_t i = 0; i < elen; i++) {
+        if (tolower((unsigned char)p[i]) != tolower((unsigned char)ext[i])) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
-static vita2d_texture *load_card_cover(const char *title_id) {
-    char path[160];
-    vita2d_texture *tex = NULL;
+static void strip_extension_upper_id(const char *filename, char *out_id, size_t out_sz) {
+    size_t len = strlen(filename);
+    const char *dot = strrchr(filename, '.');
+    size_t base_len = dot ? (size_t)(dot - filename) : len;
+    if (base_len >= out_sz) base_len = out_sz - 1;
+    for (size_t i = 0; i < base_len; i++) {
+        out_id[i] = (char)toupper((unsigned char)filename[i]);
+    }
+    out_id[base_len] = '\0';
+}
 
-    snprintf(path, sizeof(path), "%s/%s.png", ARTWORK_DIR, title_id);
-    if (file_exists(path)) {
-        tex = vita2d_load_PNG_file(path);
+static int scan_artwork_directory(GameCoverItem *items, int max_items) {
+    SceUID dfd = sceIoDopen(ARTWORK_DIR);
+    if (dfd < 0) return 0;
+
+    int count = 0;
+    SceIoDirent entry;
+
+    while (count < max_items) {
+        memset(&entry, 0, sizeof(entry));
+        int res = sceIoDread(dfd, &entry);
+        if (res <= 0) break;
+
+        if (SCE_S_ISDIR(entry.d_stat.st_mode)) continue;
+        if (entry.d_name[0] == '\0') continue;
+
+        if (ends_with_ci(entry.d_name, ".png") || ends_with_ci(entry.d_name, ".jpg") || ends_with_ci(entry.d_name, ".jpeg")) {
+            char tid[32];
+            strip_extension_upper_id(entry.d_name, tid, sizeof(tid));
+            if (tid[0] == '\0') continue;
+
+            // Avoid duplicate title_id if both .png and .jpg exist
+            int dup = 0;
+            for (int k = 0; k < count; k++) {
+                if (strcmp(items[k].title_id, tid) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            snprintf(items[count].title_id, sizeof(items[count].title_id), "%s", tid);
+            snprintf(items[count].full_path, sizeof(items[count].full_path), "%s/%s", ARTWORK_DIR, entry.d_name);
+            items[count].tex = NULL;
+            items[count].loaded = 0;
+            count++;
+        }
     }
 
-    if (!tex) {
-        snprintf(path, sizeof(path), "%s/%s.jpg", ARTWORK_DIR, title_id);
-        if (file_exists(path)) {
-            tex = vita2d_load_JPEG_file(path);
-        }
+    sceIoDclose(dfd);
+    return count;
+}
+
+static void ensure_cover_loaded(GameCoverItem *item) {
+    if (!item || item->loaded) return;
+
+    vita2d_texture *tex = NULL;
+    if (ends_with_ci(item->full_path, ".png")) {
+        tex = vita2d_load_PNG_file(item->full_path);
+    } else {
+        tex = vita2d_load_JPEG_file(item->full_path);
     }
 
     if (tex) {
         vita2d_texture_set_filters(tex, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
     }
+    item->tex = tex;
+    item->loaded = 1;
+}
 
-    return tex;
+static void unload_distant_covers(GameCoverItem *items, int count, int center_idx, int radius) {
+    for (int i = 0; i < count; i++) {
+        if (items[i].loaded && items[i].tex) {
+            if (abs(i - center_idx) > radius) {
+                vita2d_free_texture(items[i].tex);
+                items[i].tex = NULL;
+                items[i].loaded = 0;
+            }
+        }
+    }
+}
+
+static void free_all_covers(GameCoverItem *items, int count) {
+    for (int i = 0; i < count; i++) {
+        if (items[i].tex) {
+            vita2d_free_texture(items[i].tex);
+            items[i].tex = NULL;
+        }
+        items[i].loaded = 0;
+    }
 }
 
 static void calc_aspect_rect(float tex_w, float tex_h, float box_w, float box_h, float *out_w, float *out_h) {
@@ -116,27 +209,92 @@ static void draw_border_rect(float x, float y, float w, float h, float thickness
     vita2d_draw_rectangle(x + w - thickness, y + thickness, thickness, h - thickness * 2.0f, color);
 }
 
-static void draw_sky_gradient(uint32_t tint) {
+// Simulates glowing letters with soft blur halo using primitive bars/glyph blocks
+static void draw_glowing_game_label(float cx, float cy, float scale, uint8_t alpha) {
+    if (alpha == 0) return;
+
+    // Soft blur halo layers around "GAME" mark
+    float halo_w = 132.0f * scale;
+    float halo_h = 34.0f * scale;
+
+    for (int layer = 3; layer >= 1; layer--) {
+        float pad = (float)layer * 5.5f * scale;
+        uint8_t la = (uint8_t)((alpha * (26 / layer)) / 255);
+        vita2d_draw_rectangle(
+            cx - (halo_w + pad * 2.0f) * 0.5f,
+            cy - (halo_h + pad * 2.0f) * 0.5f,
+            halo_w + pad * 2.0f,
+            halo_h + pad * 2.0f,
+            RGBA8(140, 215, 255, la)
+        );
+    }
+
+    // Crisp glass pill backing behind "GAME"
+    vita2d_draw_rectangle(cx - halo_w * 0.5f, cy - halo_h * 0.5f, halo_w, halo_h, RGBA8(15, 32, 62, (uint8_t)((alpha * 175) / 255)));
+    draw_border_rect(cx - halo_w * 0.5f, cy - halo_h * 0.5f, halo_w, halo_h, 2.0f * scale, RGBA8(220, 245, 255, alpha));
+
+    // Stylized geometric "GAME" letterforms (4 letters across halo_w)
+    float lw = 22.0f * scale;
+    float lh = 20.0f * scale;
+    float gap = 8.0f * scale;
+    float total_letters_w = lw * 4.0f + gap * 3.0f;
+    float start_x = cx - total_letters_w * 0.5f;
+    float top_y = cy - lh * 0.5f;
+    float t = 3.2f * scale;
+    uint32_t bright = RGBA8(245, 252, 255, alpha);
+
+    // G
+    float gx = start_x;
+    vita2d_draw_rectangle(gx, top_y, lw, t, bright);
+    vita2d_draw_rectangle(gx, top_y, t, lh, bright);
+    vita2d_draw_rectangle(gx, top_y + lh - t, lw, t, bright);
+    vita2d_draw_rectangle(gx + lw - t, top_y + lh * 0.45f, t, lh * 0.55f, bright);
+    vita2d_draw_rectangle(gx + lw * 0.45f, top_y + lh * 0.45f, lw * 0.55f, t, bright);
+
+    // A
+    float ax = start_x + (lw + gap);
+    vita2d_draw_rectangle(ax, top_y, lw, t, bright);
+    vita2d_draw_rectangle(ax, top_y, t, lh, bright);
+    vita2d_draw_rectangle(ax + lw - t, top_y, t, lh, bright);
+    vita2d_draw_rectangle(ax, top_y + lh * 0.48f, lw, t, bright);
+
+    // M
+    float mx = start_x + (lw + gap) * 2.0f;
+    vita2d_draw_rectangle(mx, top_y, t, lh, bright);
+    vita2d_draw_rectangle(mx + lw - t, top_y, t, lh, bright);
+    vita2d_draw_rectangle(mx + lw * 0.5f - t * 0.5f, top_y, t, lh * 0.65f, bright);
+    vita2d_draw_rectangle(mx, top_y, lw, t, bright);
+
+    // E
+    float ex = start_x + (lw + gap) * 3.0f;
+    vita2d_draw_rectangle(ex, top_y, lw, t, bright);
+    vita2d_draw_rectangle(ex, top_y, t, lh, bright);
+    vita2d_draw_rectangle(ex, top_y + lh * 0.48f, lw * 0.8f, t, bright);
+    vita2d_draw_rectangle(ex, top_y + lh - t, lw, t, bright);
+}
+
+static void draw_sky_gradient(uint32_t tint, float px, float py) {
     int steps = 14;
     float h = WATER_Y / (float)steps;
     uint32_t top_col = blend_rgba(RGBA8(7, 18, 42, 255), tint, 0.22f);
     uint32_t bot_col = blend_rgba(RGBA8(46, 124, 206, 255), tint, 0.55f);
 
+    float shift_y = clampf(py * 8.0f, -10.0f, 10.0f);
     for (int i = 0; i < steps; i++) {
         float t = (float)i / (float)(steps - 1);
         uint32_t col = blend_rgba(top_col, bot_col, t);
-        vita2d_draw_rectangle(0.0f, i * h, SCREEN_W, h + 1.0f, col);
+        vita2d_draw_rectangle(0.0f, i * h + shift_y * 0.25f, SCREEN_W, h + 12.0f, col);
     }
+    (void)px;
 }
 
-// 30-second seamless phase [0.0, 1.0) so t=30s matches t=0s with zero jump
 static float get_loop_phase(uint64_t start_us) {
     uint64_t now_us = sceKernelGetProcessTimeWide();
     uint64_t mod_us = (now_us - start_us) % LOOP_PERIOD_US;
     return (float)mod_us / (float)LOOP_PERIOD_US;
 }
 
-static void draw_water_surface(float phase, uint32_t tint, float zoom_fade) {
+static void draw_water_surface(float phase, uint32_t tint, float zoom_fade, float px) {
     float two_pi = 2.0f * PI_F;
     float angle = phase * two_pi;
     int bands = 24;
@@ -146,10 +304,10 @@ static void draw_water_surface(float phase, uint32_t tint, float zoom_fade) {
     uint32_t bot_water = blend_rgba(RGBA8(4, 11, 22, 255), tint, 0.18f);
 
     float y_cursor = WATER_Y;
+    float p_shift = px * 14.0f;
+
     for (int i = 0; i < bands; i++) {
         float t0 = (float)i / (float)bands;
-        float t1 = (float)(i + 1) / (float)bands;
-        // Perspective: bands grow slightly wider toward foreground
         float seg_h = (water_h / (float)bands) * lerp_f(0.65f, 1.45f, t0);
         if (y_cursor + seg_h > SCREEN_H) {
             seg_h = SCREEN_H - y_cursor;
@@ -159,10 +317,9 @@ static void draw_water_surface(float phase, uint32_t tint, float zoom_fade) {
         uint32_t bg = blend_rgba(top_water, bot_water, t0);
         vita2d_draw_rectangle(0.0f, y_cursor, SCREEN_W, seg_h + 1.0f, bg);
 
-        // Two harmonic waves for organic water motion
         float w1 = sinf(angle * 2.0f + t0 * 12.0f);
         float w2 = cosf(angle * 3.0f - t0 * 8.0f + w1 * 0.4f);
-        float shift_x = (w1 * 26.0f + w2 * 14.0f) * lerp_f(0.25f, 1.15f, t0);
+        float shift_x = (w1 * 26.0f + w2 * 14.0f) * lerp_f(0.25f, 1.15f, t0) + p_shift * (0.2f + t0);
 
         float spec = 0.5f + 0.5f * (0.65f * w1 + 0.35f * w2);
         float alpha_f = (1.0f - t0 * 0.72f) * (12.0f + 26.0f * spec) * (1.0f - 0.55f * zoom_fade);
@@ -175,57 +332,35 @@ static void draw_water_surface(float phase, uint32_t tint, float zoom_fade) {
         uint32_t ripple_col = RGBA8(r, g, b, (uint8_t)alpha_f);
 
         float rib_h = seg_h * lerp_f(0.25f, 0.52f, spec);
-        vita2d_draw_rectangle(shift_x - 60.0f, y_cursor + (seg_h - rib_h) * 0.5f, SCREEN_W + 120.0f, rib_h, ripple_col);
+        vita2d_draw_rectangle(shift_x - 70.0f, y_cursor + (seg_h - rib_h) * 0.5f, SCREEN_W + 140.0f, rib_h, ripple_col);
 
         y_cursor += seg_h;
     }
 
-    // Soft horizon reflection line
     uint32_t line_col = RGBA8(225, 246, 255, (uint8_t)(85.0f * (1.0f - 0.6f * zoom_fade)));
     vita2d_draw_rectangle(0.0f, WATER_Y, SCREEN_W, 2.0f, line_col);
 }
 
-static void draw_card_content(SectionCard *card, float left, float top, float cw, float ch, uint8_t card_alpha) {
-    uint32_t body = RGBA8(
-        (uint8_t)((card->card_color >> 0) & 0xFF),
-        (uint8_t)((card->card_color >> 8) & 0xFF),
-        (uint8_t)((card->card_color >> 16) & 0xFF),
-        card_alpha
-    );
-    vita2d_draw_rectangle(left, top, cw, ch, body);
+static void draw_texture_aspect_fit(vita2d_texture *tex, float left, float top, float cw, float ch, float pad, uint32_t tint) {
+    if (!tex) return;
+    float tex_w = (float)vita2d_texture_get_width(tex);
+    float tex_h = (float)vita2d_texture_get_height(tex);
+    float avail_w = cw - pad * 2.0f;
+    float avail_h = ch - pad * 2.0f;
 
-    if (card->cover) {
-        float tex_w = (float)vita2d_texture_get_width(card->cover);
-        float tex_h = (float)vita2d_texture_get_height(card->cover);
-        float pad = 6.0f;
-        float avail_w = cw - pad * 2.0f;
-        float avail_h = ch - pad * 2.0f;
+    float draw_w = 0.0f;
+    float draw_h = 0.0f;
+    calc_aspect_rect(tex_w, tex_h, avail_w, avail_h, &draw_w, &draw_h);
 
-        float draw_w = 0.0f;
-        float draw_h = 0.0f;
-        calc_aspect_rect(tex_w, tex_h, avail_w, avail_h, &draw_w, &draw_h);
+    float img_x = left + (cw - draw_w) * 0.5f;
+    float img_y = top + (ch - draw_h) * 0.5f;
+    float sx = draw_w / tex_w;
+    float sy = draw_h / tex_h;
 
-        float img_x = left + (cw - draw_w) * 0.5f;
-        float img_y = top + (ch - draw_h) * 0.5f;
-        float scale_x = draw_w / tex_w;
-        float scale_y = draw_h / tex_h;
-
-        vita2d_draw_texture_tint_scale(
-            card->cover,
-            img_x,
-            img_y,
-            scale_x,
-            scale_y,
-            RGBA8(255, 255, 255, card_alpha)
-        );
-    }
-
-    // Top aero-glass highlight
-    uint8_t sheen_a = (uint8_t)((card_alpha * 45) / 255);
-    vita2d_draw_rectangle(left + 2.0f, top + 2.0f, cw - 4.0f, ch * 0.24f, RGBA8(255, 255, 255, sheen_a));
+    vita2d_draw_texture_tint_scale(tex, img_x, img_y, sx, sy, tint);
 }
 
-static void draw_card_reflection(SectionCard *card, float cx, float cw, float ch, float phase, float strength) {
+static void draw_reflection_below_water(vita2d_texture *tex, uint32_t fallback_col, float cx, float cw, float ch, float phase, float strength) {
     if (strength <= 0.01f) return;
 
     float angle = phase * 2.0f * PI_F;
@@ -238,27 +373,22 @@ static void draw_card_reflection(SectionCard *card, float cx, float cw, float ch
         float ry = WATER_Y + 3.0f + i * slice_h;
         if (ry >= SCREEN_H) break;
 
-        // Water wave distortion increases with depth t
         float wave1 = sinf(angle * 2.0f + t * 14.0f);
         float wave2 = cosf(angle * 3.0f - t * 10.0f);
         float ripple_dx = (wave1 * 6.0f + wave2 * 3.5f) * (0.25f + t * 1.4f);
-        float slice_w = cw * (1.0f + t * 0.08f);
-        float rx = cx - (slice_w * 0.5f) + ripple_dx;
 
-        // Smooth quadratic fade-out into water depth
         float fade = (1.0f - t) * (1.0f - t);
         float alpha = fade * (78.0f + 18.0f * wave1) * strength;
         if (alpha < 0.0f) alpha = 0.0f;
         if (alpha > 255.0f) alpha = 255.0f;
 
-        if (card->cover) {
-            float tex_w = (float)vita2d_texture_get_width(card->cover);
-            float tex_h = (float)vita2d_texture_get_height(card->cover);
+        if (tex) {
+            float tex_w = (float)vita2d_texture_get_width(tex);
+            float tex_h = (float)vita2d_texture_get_height(tex);
             float draw_w = 0.0f;
             float draw_h = 0.0f;
-            calc_aspect_rect(tex_w, tex_h, cw, ch, &draw_w, &draw_h);
+            calc_aspect_rect(tex_w, tex_h, cw - 12.0f, ch - 12.0f, &draw_w, &draw_h);
 
-            // Sample from lower portion of texture moving upward as reflection goes down
             float sample_h = tex_h * 0.08f;
             float src_y = tex_h * (0.92f - t * 0.45f) + wave2 * (tex_h * 0.02f);
             if (src_y < 0.0f) src_y = 0.0f;
@@ -269,7 +399,7 @@ static void draw_card_reflection(SectionCard *card, float cx, float cw, float ch
             float img_rx = cx - (draw_w * 0.5f) + ripple_dx;
 
             vita2d_draw_texture_tint_part_scale(
-                card->cover,
+                tex,
                 img_rx,
                 ry,
                 0.0f,
@@ -281,15 +411,28 @@ static void draw_card_reflection(SectionCard *card, float cx, float cw, float ch
                 RGBA8(225, 242, 255, (uint8_t)alpha)
             );
         } else {
+            float slice_w = cw * (1.0f + t * 0.08f);
+            float rx = cx - (slice_w * 0.5f) + ripple_dx;
             uint32_t r_col = RGBA8(
-                (uint8_t)((card->card_color >> 0) & 0xFF),
-                (uint8_t)((card->card_color >> 8) & 0xFF),
-                (uint8_t)((card->card_color >> 16) & 0xFF),
+                (uint8_t)((fallback_col >> 0) & 0xFF),
+                (uint8_t)((fallback_col >> 8) & 0xFF),
+                (uint8_t)((fallback_col >> 16) & 0xFF),
                 (uint8_t)alpha
             );
             vita2d_draw_rectangle(rx, ry, slice_w, slice_h * 0.85f, r_col);
         }
     }
+}
+
+static void launch_game_title_id(const char *title_id) {
+    if (!title_id || title_id[0] == '\0') return;
+    char uri[96];
+    snprintf(uri, sizeof(uri), "psgm:play?titleid=%s", title_id);
+    sceAppMgrLaunchAppByUri(0, uri);
+}
+
+static int point_in_rect(float px, float py, float x, float y, float w, float h) {
+    return (px >= x && px <= (x + w) && py >= y && py <= (y + h));
 }
 
 int main(void) {
@@ -298,27 +441,44 @@ int main(void) {
     vita2d_set_vblank_wait(1);
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    sceTouchEnableSampling(SCE_TOUCH_PORT_FRONT);
 
-    SectionCard cards[6] = {
-        { "Energetic", "PCSE00001", RGBA8(225, 175, 40, 255), RGBA8(45, 120, 210, 255), NULL, 0 },
-        { "Mellow",    "PCSF00007", RGBA8(55, 110, 175, 255), RGBA8(35, 95, 165, 255), NULL, 0 },
-        { "Emotional", "GTASA0000", RGBA8(165, 65, 125, 255), RGBA8(155, 55, 120, 255), NULL, 0 },
-        { "Upbeat",    "PCSB00001", RGBA8(210, 80, 145, 255), RGBA8(190, 65, 130, 255), NULL, 0 },
-        { "Lounge",    "PCSE00002", RGBA8(185, 85, 45, 255),  RGBA8(120, 65, 55, 255),  NULL, 0 },
-        { "Dance",     "PCSF00001", RGBA8(95, 70, 165, 255),  RGBA8(90, 55, 140, 255),  NULL, 0 }
+    int motion_ok = (sceMotionStartSampling() >= 0);
+
+    SectionCard sections[6] = {
+        { "Game",     RGBA8(42, 112, 196, 255), RGBA8(45, 130, 225, 255), 1 },
+        { "PSP/PS1",  RGBA8(55, 110, 175, 255), RGBA8(35, 95, 165, 255),  0 },
+        { "Ports",    RGBA8(165, 65, 125, 255), RGBA8(155, 55, 120, 255), 0 },
+        { "Homebrew", RGBA8(210, 80, 145, 255), RGBA8(190, 65, 130, 255), 0 },
+        { "Media",    RGBA8(185, 85, 45, 255),  RGBA8(120, 65, 55, 255),  0 },
+        { "Extras",   RGBA8(95, 70, 165, 255),  RGBA8(90, 55, 140, 255),  0 }
     };
-    const int num_cards = 6;
+    const int num_sections = 6;
 
-    for (int i = 0; i < num_cards; i++) {
-        cards[i].cover = load_card_cover(cards[i].title_id);
-        cards[i].cover_checked = 1;
-    }
+    GameCoverItem covers[MAX_COVERS];
+    memset(covers, 0, sizeof(covers));
+    int cover_count = scan_artwork_directory(covers, MAX_COVERS);
 
-    int selected = 1;
-    float smooth_selected = 1.0f;
+    int selected_section = 0;
+    float smooth_section = 0.0f;
 
-    ViewState state = VIEW_CAROUSEL;
+    int selected_cover = 0;
+    float smooth_cover = 0.0f;
+
+    ViewState view_state = VIEW_SECTIONS;
     float zoom_t = 0.0f;
+
+    float parallax_x = 0.0f;
+    float parallax_y = 0.0f;
+
+    // Touch tracking state
+    int touch_active = 0;
+    float touch_start_x = 0.0f;
+    float touch_start_y = 0.0f;
+    float touch_last_x = 0.0f;
+    float touch_moved_dist = 0.0f;
+    float touch_velocity = 0.0f;
 
     uint32_t prev_buttons = 0;
     uint64_t start_us = sceKernelGetProcessTimeWide();
@@ -331,108 +491,313 @@ int main(void) {
         uint32_t pressed = pad.buttons & ~prev_buttons;
         prev_buttons = pad.buttons;
 
-        float phase = get_loop_phase(start_us);
+        // Motion parallax sampling
+        float target_px = 0.0f;
+        float target_py = 0.0f;
+        if (motion_ok) {
+            SceMotionState mstate;
+            memset(&mstate, 0, sizeof(mstate));
+            if (sceMotionGetState(&mstate) >= 0) {
+                target_px = clampf(mstate.acceleration.x * 1.4f, -1.0f, 1.0f);
+                target_py = clampf((mstate.acceleration.y + 0.6f) * 1.2f, -1.0f, 1.0f);
+            }
+        }
+        parallax_x += (target_px - parallax_x) * 0.10f;
+        parallax_y += (target_py - parallax_y) * 0.10f;
 
-        if (state == VIEW_CAROUSEL) {
-            if (pressed & SCE_CTRL_RIGHT) {
-                selected = (selected + 1) % num_cards;
+        // Touch sampling
+        SceTouchData touch;
+        memset(&touch, 0, sizeof(touch));
+        sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+
+        int tap_detected = 0;
+        float tap_x = 0.0f;
+        float tap_y = 0.0f;
+
+        if (touch.reportNum > 0) {
+            float tx = (float)touch.report[0].x * (SCREEN_W / 1920.0f);
+            float ty = (float)touch.report[0].y * (SCREEN_H / 1088.0f);
+
+            if (!touch_active) {
+                touch_active = 1;
+                touch_start_x = tx;
+                touch_start_y = ty;
+                touch_last_x = tx;
+                touch_moved_dist = 0.0f;
+                touch_velocity = 0.0f;
+            } else {
+                float dx = tx - touch_last_x;
+                touch_moved_dist += fabsf(dx) + fabsf(ty - touch_start_y) * 0.15f;
+                touch_velocity = dx * 0.025f;
+
+                if (view_state == VIEW_SECTIONS) {
+                    smooth_section = clampf(smooth_section - dx * 0.0085f, 0.0f, (float)(num_sections - 1));
+                } else if (view_state == VIEW_SECTION_ITEMS && cover_count > 0) {
+                    smooth_cover = clampf(smooth_cover - dx * 0.0095f, 0.0f, (float)(cover_count - 1));
+                }
+
+                touch_last_x = tx;
             }
-            if (pressed & SCE_CTRL_LEFT) {
-                selected = (selected - 1 + num_cards) % num_cards;
-            }
-            if (pressed & SCE_CTRL_CROSS) {
-                state = VIEW_ZOOM_IN;
-            }
-        } else if (state == VIEW_SECTION) {
-            if (pressed & SCE_CTRL_CIRCLE) {
-                state = VIEW_ZOOM_OUT;
+        } else {
+            if (touch_active) {
+                if (touch_moved_dist < 14.0f) {
+                    tap_detected = 1;
+                    tap_x = touch_start_x;
+                    tap_y = touch_start_y;
+                }
+                touch_active = 0;
             }
         }
 
-        if (state == VIEW_ZOOM_IN) {
+        // Physical button handling
+        if (view_state == VIEW_SECTIONS) {
+            if (pressed & SCE_CTRL_RIGHT) {
+                selected_section = (selected_section + 1) % num_sections;
+                touch_velocity = 0.0f;
+            }
+            if (pressed & SCE_CTRL_LEFT) {
+                selected_section = (selected_section - 1 + num_sections) % num_sections;
+                touch_velocity = 0.0f;
+            }
+            if (pressed & SCE_CTRL_CROSS) {
+                if (sections[selected_section].is_games_section && cover_count > 0) {
+                    ensure_cover_loaded(&covers[selected_cover]);
+                    if (selected_cover > 0) ensure_cover_loaded(&covers[selected_cover - 1]);
+                    if (selected_cover + 1 < cover_count) ensure_cover_loaded(&covers[selected_cover + 1]);
+                }
+                view_state = VIEW_ZOOM_IN;
+            }
+        } else if (view_state == VIEW_SECTION_ITEMS) {
+            if (pressed & SCE_CTRL_CIRCLE) {
+                view_state = VIEW_ZOOM_OUT;
+            }
+            if (cover_count > 0) {
+                if (pressed & SCE_CTRL_RIGHT) {
+                    selected_cover = (selected_cover + 1) % cover_count;
+                    touch_velocity = 0.0f;
+                }
+                if (pressed & SCE_CTRL_LEFT) {
+                    selected_cover = (selected_cover - 1 + cover_count) % cover_count;
+                    touch_velocity = 0.0f;
+                }
+                if (pressed & SCE_CTRL_CROSS) {
+                    launch_game_title_id(covers[selected_cover].title_id);
+                }
+            } else {
+                if (pressed & SCE_CTRL_CROSS) {
+                    view_state = VIEW_ZOOM_OUT;
+                }
+            }
+        }
+
+        // Apply inertia when released
+        if (!touch_active && fabsf(touch_velocity) > 0.001f) {
+            if (view_state == VIEW_SECTIONS) {
+                smooth_section = clampf(smooth_section - touch_velocity, 0.0f, (float)(num_sections - 1));
+                selected_section = (int)roundf(smooth_section);
+            } else if (view_state == VIEW_SECTION_ITEMS && cover_count > 0) {
+                smooth_cover = clampf(smooth_cover - touch_velocity, 0.0f, (float)(cover_count - 1));
+                selected_cover = (int)roundf(smooth_cover);
+            }
+            touch_velocity *= 0.88f;
+        } else if (!touch_active) {
+            if (view_state == VIEW_SECTIONS) {
+                smooth_section += ((float)selected_section - smooth_section) * 0.16f;
+            } else if (view_state == VIEW_SECTION_ITEMS && cover_count > 0) {
+                smooth_cover += ((float)selected_cover - smooth_cover) * 0.16f;
+            }
+        }
+
+        // Lazy-load visible covers and free distant ones to keep memory lean
+        if (sections[selected_section].is_games_section && cover_count > 0 && (view_state == VIEW_ZOOM_IN || view_state == VIEW_SECTION_ITEMS)) {
+            int center_c = (int)roundf(smooth_cover);
+            for (int k = center_c - 2; k <= center_c + 2; k++) {
+                if (k >= 0 && k < cover_count) {
+                    ensure_cover_loaded(&covers[k]);
+                }
+            }
+            unload_distant_covers(covers, cover_count, center_c, 3);
+        } else if (view_state == VIEW_SECTIONS) {
+            unload_distant_covers(covers, cover_count, -100, 0);
+        }
+
+        // Zoom transition updates
+        if (view_state == VIEW_ZOOM_IN) {
             zoom_t += 0.06f;
             if (zoom_t >= 1.0f) {
                 zoom_t = 1.0f;
-                state = VIEW_SECTION;
+                view_state = VIEW_SECTION_ITEMS;
             }
-        } else if (state == VIEW_ZOOM_OUT) {
+        } else if (view_state == VIEW_ZOOM_OUT) {
             zoom_t -= 0.06f;
             if (zoom_t <= 0.0f) {
                 zoom_t = 0.0f;
-                state = VIEW_CAROUSEL;
+                view_state = VIEW_SECTIONS;
             }
         }
 
-        smooth_selected += ((float)selected - smooth_selected) * 0.16f;
         float z = smoothstep01(zoom_t);
+        float phase = get_loop_phase(start_us);
 
         vita2d_start_drawing();
         vita2d_clear_screen();
 
-        draw_sky_gradient(cards[selected].ambient_tint);
-        draw_water_surface(phase, cards[selected].ambient_tint, z);
+        uint32_t active_tint = sections[selected_section].ambient_tint;
+        draw_sky_gradient(active_tint, parallax_x, parallax_y);
+        draw_water_surface(phase, active_tint, z, parallax_x);
 
         float base_cx = SCREEN_W * 0.5f;
         float base_cy = 215.0f;
 
-        for (int i = 0; i < num_cards; i++) {
-            float rel = (float)i - smooth_selected;
-            if (fabsf(rel) > 3.2f) continue;
+        // Render Sections Carousel (fades/zooms when entering a section)
+        if (z < 0.99f) {
+            float sec_fade = 1.0f - z;
+            for (int i = 0; i < num_sections; i++) {
+                float rel = (float)i - smooth_section;
+                if (fabsf(rel) > 3.2f) continue;
 
-            float theta = rel * 0.34f;
-            float curve_x = sinf(theta) * 320.0f;
-            float depth_scale = cosf(theta);
-            float scale = lerp_f(0.55f, 1.05f, clamp01(depth_scale)) * (1.0f - 0.35f * z);
+                float theta = rel * 0.34f;
+                float curve_x = sinf(theta) * 320.0f;
+                float depth_scale = cosf(theta);
+                float scale = lerp_f(0.55f, (i == selected_section) ? 1.15f : 1.0f, clamp01(depth_scale)) * (1.0f - 0.35f * z);
 
-            float row_offset_y = ((i % 2 == 0) ? -42.0f : 42.0f) * scale;
-            float cx = base_cx + curve_x;
-            float cy = base_cy + row_offset_y - z * 35.0f;
+                // Subtle parallax offset per section card
+                float p_card_x = -parallax_x * lerp_f(8.0f, 18.0f, clamp01(depth_scale));
+                float p_card_y = -parallax_y * 6.0f;
 
-            float cw = 190.0f * scale;
-            float ch = 105.0f * scale;
+                float row_offset_y = ((i % 2 == 0) ? -42.0f : 42.0f) * scale;
+                float cx = base_cx + curve_x + p_card_x;
+                float cy = base_cy + row_offset_y + p_card_y - z * 35.0f;
 
-            if (i == selected && z > 0.0f) {
-                cx = lerp_f(cx, 245.0f, z);
-                cy = lerp_f(cy, 240.0f, z);
-                cw = lerp_f(cw, 320.0f, z);
-                ch = lerp_f(ch, 310.0f, z);
-            }
+                float cw = 190.0f * scale;
+                float ch = 105.0f * scale;
+                float left = cx - cw * 0.5f;
+                float top = cy - ch * 0.5f;
 
-            float left = cx - cw * 0.5f;
-            float top = cy - ch * 0.5f;
+                // Tap on section card
+                if (tap_detected && view_state == VIEW_SECTIONS && point_in_rect(tap_x, tap_y, left, top, cw, ch)) {
+                    if (i == selected_section) {
+                        if (sections[i].is_games_section && cover_count > 0) {
+                            ensure_cover_loaded(&covers[selected_cover]);
+                        }
+                        view_state = VIEW_ZOOM_IN;
+                    } else {
+                        selected_section = i;
+                        touch_velocity = 0.0f;
+                    }
+                    tap_detected = 0;
+                }
 
-            uint8_t card_alpha = (uint8_t)lerp_f(140.0f, 255.0f, clamp01(depth_scale) * (1.0f - 0.65f * z));
-            if (i == selected) card_alpha = 255;
+                uint8_t card_a = (uint8_t)(lerp_f(140.0f, 255.0f, clamp01(depth_scale)) * sec_fade);
+                if (i == selected_section) card_a = (uint8_t)(255.0f * sec_fade);
 
-            draw_card_content(&cards[i], left, top, cw, ch, card_alpha);
+                uint32_t body = RGBA8(
+                    (uint8_t)((sections[i].card_color >> 0) & 0xFF),
+                    (uint8_t)((sections[i].card_color >> 8) & 0xFF),
+                    (uint8_t)((sections[i].card_color >> 16) & 0xFF),
+                    card_a
+                );
+                vita2d_draw_rectangle(left, top, cw, ch, body);
 
-            if (i == selected) {
-                uint32_t glow = RGBA8(235, 248, 255, (uint8_t)(230.0f * (1.0f - 0.5f * z)));
-                draw_border_rect(left - 2.0f, top - 2.0f, cw + 4.0f, ch + 4.0f, 3.0f, glow);
-                draw_card_reflection(&cards[i], cx, cw, ch, phase, 1.0f - z);
+                // Aero-glass highlight frame on active section
+                if (i == selected_section) {
+                    uint32_t glow = RGBA8(235, 248, 255, (uint8_t)(230.0f * sec_fade));
+                    draw_border_rect(left - 2.0f, top - 2.0f, cw + 4.0f, ch + 4.0f, 3.0f, glow);
+                    draw_reflection_below_water(NULL, sections[i].card_color, cx, cw, ch, phase, sec_fade);
+                }
+
+                // Glowing "GAME" mark on first/center section
+                if (sections[i].is_games_section) {
+                    draw_glowing_game_label(cx, cy, scale, card_a);
+                }
             }
         }
 
-        // Indicator bar beneath active card
-        uint8_t bar_a = (uint8_t)(210.0f * (1.0f - 0.7f * z));
+        // Render Section Covers View (when zoomed into a section)
+        if (z > 0.02f) {
+            if (sections[selected_section].is_games_section && cover_count > 0) {
+                for (int i = 0; i < cover_count; i++) {
+                    float rel = (float)i - smooth_cover;
+                    if (fabsf(rel) > 3.2f) continue;
+
+                    float theta = rel * 0.36f;
+                    float curve_x = sinf(theta) * 330.0f;
+                    float depth_scale = cosf(theta);
+                    float scale = lerp_f(0.55f, (i == selected_cover) ? 1.15f : 1.0f, clamp01(depth_scale)) * lerp_f(0.5f, 1.0f, z);
+
+                    // Subtle parallax on game covers
+                    float p_cov_x = -parallax_x * lerp_f(10.0f, 22.0f, clamp01(depth_scale));
+                    float p_cov_y = -parallax_y * 8.0f;
+
+                    float cx = base_cx + curve_x + p_cov_x;
+                    float cy = 212.0f + p_cov_y;
+                    float cw = 210.0f * scale;
+                    float ch = 135.0f * scale;
+                    float left = cx - cw * 0.5f;
+                    float top = cy - ch * 0.5f;
+
+                    if (tap_detected && view_state == VIEW_SECTION_ITEMS && point_in_rect(tap_x, tap_y, left, top, cw, ch)) {
+                        if (i == selected_cover) {
+                            launch_game_title_id(covers[i].title_id);
+                        } else {
+                            selected_cover = i;
+                            touch_velocity = 0.0f;
+                        }
+                        tap_detected = 0;
+                    }
+
+                    uint8_t cov_a = (uint8_t)(lerp_f(145.0f, 255.0f, clamp01(depth_scale)) * z);
+                    if (i == selected_cover) cov_a = (uint8_t)(255.0f * z);
+
+                    uint32_t backing = RGBA8(16, 28, 48, (uint8_t)(cov_a * 0.75f));
+                    vita2d_draw_rectangle(left, top, cw, ch, backing);
+
+                    if (covers[i].loaded && covers[i].tex) {
+                        draw_texture_aspect_fit(covers[i].tex, left, top, cw, ch, 6.0f, RGBA8(255, 255, 255, cov_a));
+                    }
+
+                    if (i == selected_cover) {
+                        uint32_t glow = RGBA8(235, 248, 255, (uint8_t)(235.0f * z));
+                        draw_border_rect(left - 2.0f, top - 2.0f, cw + 4.0f, ch + 4.0f, 3.0f, glow);
+                        draw_reflection_below_water(
+                            covers[i].loaded ? covers[i].tex : NULL,
+                            sections[selected_section].card_color,
+                            cx,
+                            cw,
+                            ch,
+                            phase,
+                            z
+                        );
+                    }
+                }
+
+                // Tap outside covers when zoomed in returns to sections
+                if (tap_detected && view_state == VIEW_SECTION_ITEMS && tap_y > 385.0f) {
+                    view_state = VIEW_ZOOM_OUT;
+                    tap_detected = 0;
+                }
+            } else {
+                // Empty/non-game section panel: tap returns to sections
+                uint8_t panel_a = (uint8_t)(210.0f * z);
+                vita2d_draw_rectangle(240.0f, 125.0f, 480.0f, 200.0f, RGBA8(15, 25, 45, panel_a));
+                draw_border_rect(240.0f, 125.0f, 480.0f, 200.0f, 2.0f, RGBA8(220, 242, 255, panel_a));
+                if (tap_detected && view_state == VIEW_SECTION_ITEMS) {
+                    view_state = VIEW_ZOOM_OUT;
+                    tap_detected = 0;
+                }
+            }
+        }
+
+        // Bottom indicator bar
+        uint8_t bar_a = (uint8_t)(210.0f * (1.0f - 0.5f * z));
         vita2d_draw_rectangle(380.0f, 352.0f, 200.0f, 3.0f, RGBA8(235, 248, 255, bar_a));
-
-        if (z > 0.05f) {
-            uint8_t panel_a = (uint8_t)(210.0f * z);
-            vita2d_draw_rectangle(450.0f, 150.0f, 440.0f, 180.0f, RGBA8(15, 25, 45, panel_a));
-            vita2d_draw_rectangle(450.0f, 336.0f, 440.0f, 2.0f, RGBA8(240, 245, 255, panel_a));
-        }
 
         vita2d_end_drawing();
         vita2d_swap_buffers();
         sceDisplayWaitVblankStart();
     }
 
-    for (int i = 0; i < num_cards; i++) {
-        if (cards[i].cover) {
-            vita2d_free_texture(cards[i].cover);
-        }
-    }
+    free_all_covers(covers, cover_count);
     vita2d_fini();
     return 0;
 }
