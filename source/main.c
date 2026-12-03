@@ -55,6 +55,13 @@ static uint32_t blend_rgba(uint32_t c1, uint32_t c2, float t) {
     return RGBA8(r, g, b, a);
 }
 
+static void draw_border_rect(float x, float y, float w, float h, float thickness, uint32_t color) {
+    vita2d_draw_rectangle(x, y, w, thickness, color);
+    vita2d_draw_rectangle(x, y + h - thickness, w, thickness, color);
+    vita2d_draw_rectangle(x, y + thickness, thickness, h - thickness * 2.0f, color);
+    vita2d_draw_rectangle(x + w - thickness, y + thickness, thickness, h - thickness * 2.0f, color);
+}
+
 // 30-second seamless phase [0.0, 1.0) so t=30s matches t=0s with zero jump
 static float get_loop_phase(uint64_t start_us) {
     uint64_t now_us = sceKernelGetProcessTimeWide();
@@ -102,6 +109,7 @@ static void draw_water_surface(float phase, uint32_t tint, float zoom_fade) {
 }
 
 static void draw_card_reflection(float cx, float cy, float w, float h, float phase, uint32_t col, float strength) {
+    (void)cy;
     if (strength <= 0.01f) return;
 
     float angle = phase * 2.0f * PI_F;
@@ -254,7 +262,7 @@ int main(void) {
             // Aero-glass highlight frame on active card
             if (i == selected) {
                 uint32_t glow = RGBA8(235, 248, 255, (uint8_t)(230.0f * (1.0f - 0.5f * z)));
-                vita2d_draw_empty_rectangle(left - 2.0f, top - 2.0f, cw + 4.0f, ch + 4.0f, 3.0f, glow);
+                draw_border_rect(left - 2.0f, top - 2.0f, cw + 4.0f, ch + 4.0f, 3.0f, glow);
                 draw_card_reflection(cx, cy, cw, ch, phase, cards[i].card_color, 1.0f - z);
             }
         }
