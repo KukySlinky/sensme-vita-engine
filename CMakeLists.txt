@@ -19,6 +19,9 @@ target_link_libraries(${PROJECT_NAME}
     SceDisplay_stub
     SceGxm_stub
     SceCtrl_stub
+    SceAppMgr_stub
+    SceCommonDialog_stub
+    SceSharedFb_stub
     SceKernelThreadMgr_stub
     SceLibKernel_stub
     m
