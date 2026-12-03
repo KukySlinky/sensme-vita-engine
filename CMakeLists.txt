@@ -22,6 +22,10 @@ target_link_libraries(${PROJECT_NAME}
 
 vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME})
 
+vita_create_param_sfo(PARAM.SFO "${PROJECT_NAME}"
+    VERSION "01.00"
+)
+
 vita_create_vpk(${PROJECT_NAME}.vpk ${PROJECT_NAME}.self
     PARAM.SFO
     FILES
